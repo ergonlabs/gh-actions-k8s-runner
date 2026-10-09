@@ -91,13 +91,20 @@ spec:
       limits:
         memory: 4Gi
 
+    # Liveness budget must outlast the server's own */10 cleanup:storage-locations
+    # task, which blocks the event loop (and /health) while it deletes blobs on
+    # the LUN -- 116s observed 2026-10-08. At the old 90s budget (9 x 10s) the
+    # kill landed before the task finished, so its work never completed and it
+    # re-ran every 10 min: a self-sustaining crash loop (restarts every ~10m on
+    # 2026-10-09, each killed container's last log line ~90s before an :x0
+    # tick). 36 x 10s = 6 min lets it finish; a true wedge still recovers.
     livenessProbe:
       httpGet:
         path: /health
         port: cache
       timeoutSeconds: 10
       periodSeconds: 10
-      failureThreshold: 9
+      failureThreshold: 36
 
     readinessProbe:
       httpGet:
