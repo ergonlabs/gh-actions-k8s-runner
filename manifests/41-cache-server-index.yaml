@@ -1,0 +1,81 @@
+# Ensures arc-cache's sqlite DB has an index on cache_entries(locationId).
+#
+# WHY
+#   The cache server's built-in */10 task `cleanup:storage-locations` selects
+#   storage_locations rows with
+#     NOT EXISTS (SELECT 1 FROM cache_entries WHERE locationId = storage_locations.id)
+#   and upstream's schema (server 9.7.0, chart 1.1.3) has no index on
+#   cache_entries.locationId, so sqlite does a full SCAN of cache_entries per
+#   storage_locations row: quadratic in cache size. At ~49.6k entries
+#   (2026-10-12) that query alone took ~130-155s on EVERY pass, even when it
+#   deleted nothing, and better-sqlite3 is synchronous, so the whole server
+#   (event loop, /health, every in-flight download) froze for 2+ min out of
+#   every 10. In-flight blob downloads lost their "Storage Reader Lease" and
+#   died mid-stream; buildkit's `--cache-from type=gha` then hung on the
+#   half-read layer until `tilt ci`'s 20m timeout (sugarmaple-app job
+#   114680646753: git-service layer ef1dbfdb stuck at 13.63/71 MB from the
+#   06:00 tick). This is also what drove the 2026-10-09 liveness crash loop
+#   that 40-cache-server.yaml's raised failureThreshold papered over.
+#
+#   Measured on a copy of the live DB: 137,396 ms without the index, 45 ms
+#   with it (index build: 187 ms).
+#
+# HOW
+#   The chart has no initContainers hook, so this is a CronJob using the
+#   server's own image (it already has node + better-sqlite3). CREATE INDEX
+#   IF NOT EXISTS is idempotent and the index lives in the DB file on the LUN,
+#   so after the first run every later run is a no-op; it only does real work
+#   if the DB is ever recreated. The name is arc-infra-prefixed so it can't
+#   collide with an index a future upstream migration might add.
+#   Remove this once upstream ships its own index on that column.
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: arc-cache-index
+  namespace: arc-runners
+spec:
+  schedule: "7 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 600
+      template:
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            runAsUser: 1000   # same uid as arc-cache; owns /mnt/arc-block/cache
+            runAsNonRoot: true
+          containers:
+            - name: ensure-index
+              # Keep in sync with the server image the chart deploys.
+              image: ghcr.io/falcondev-oss/github-actions-cache-server:9.7.0
+              workingDir: /app/server   # so require() finds better-sqlite3
+              command:
+                - node
+                - -e
+                - |
+                  const fs = require("fs");
+                  const path = "/data/cache-server.db";
+                  if (!fs.existsSync(path)) { console.log("no db yet, nothing to do"); process.exit(0); }
+                  const db = new (require("better-sqlite3"))(path, { timeout: 60000 });
+                  const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cache_entries'").get();
+                  if (!hasTable) { console.log("cache_entries not created yet, nothing to do"); process.exit(0); }
+                  const t = Date.now();
+                  db.exec("CREATE INDEX IF NOT EXISTS arc_infra_idx_cache_entries_locationId ON cache_entries (locationId)");
+                  console.log(`index ensured in ${Date.now() - t} ms`);
+                  db.close();
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+          volumes:
+            - name: data
+              hostPath:
+                path: /mnt/arc-block/cache
+                type: Directory

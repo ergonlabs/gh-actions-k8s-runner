@@ -539,6 +539,32 @@ point dind's dockerd at a cgroup parent inside its own scope (`--cgroup-parent` 
 delegation), or cap the kind node container itself (`docker update --memory`) from the job.
 Both change E2E behaviour and should be trialled.
 
+## 18. arc-cache freezes for 2+ minutes every 10 minutes without an index upstream doesn't ship
+
+**Symptom.** E2E jobs fail `tilt ci` at its 20m timeout with a `buildx --cache-from type=gha`
+layer pull stuck at the same byte count for many minutes (2026-10-12: git-service layer
+`ef1dbfdb…` frozen at 13.63/71 MB from 06:00Z, job 114680646753). arc-cache logs
+`Download stream failed ... Storage Reader Lease was lost` about 2 minutes after an `:x0` tick.
+Earlier variants of the same freeze: `short read` / `failed size validation` on cache reads,
+`CreateArtifact` ECONNRESET, and the 2026-10-09 liveness crash loop.
+
+**Cause.** The server's built-in `*/10` `cleanup:storage-locations` selects orphaned rows with
+`NOT EXISTS (SELECT … FROM cache_entries WHERE locationId = storage_locations.id)`. Upstream's
+schema (server 9.7.0) has no index on `cache_entries.locationId`, so sqlite does a full scan of
+`cache_entries` for every `storage_locations` row, which is quadratic. better-sqlite3 is
+synchronous, so the whole server is frozen while the query runs. At ~49.6k entries every pass took
+**~130–155 s even with nothing to delete**. Any download in flight across that window loses its
+reader lease and dies.
+
+**Evidence.** `EXPLAIN QUERY PLAN` showed `SCAN cache_entries` inside the correlated subquery.
+On a copy of the live DB the query took **137,396 ms without the index and 45 ms with it**. The live plan
+after the fix: `SEARCH cache_entries USING INDEX arc_infra_idx_cache_entries_locationId`.
+
+**What we did.** `41-cache-server-index.yaml`, an hourly CronJob running
+`CREATE INDEX IF NOT EXISTS arc_infra_idx_cache_entries_locationId` with the server's own image
+(the chart has no initContainers hook). The liveness budget in `40-cache-server.yaml` (36 × 10s)
+stays as a safety margin. Drop the CronJob once upstream adds its own index.
+
 ## 13. Things that look like problems but aren't
 
 - **`docker system prune` frees nothing.** On a box like this Docker reports 0 B reclaimable

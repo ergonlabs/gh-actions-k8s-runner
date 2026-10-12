@@ -113,6 +113,7 @@ if [ ! -d "$ARC_BLOCK_MOUNT/cache" ]; then
   echo "      $DOCKER run --rm -v $ARC_BLOCK_MOUNT:/b alpine sh -c 'mkdir -p /b/cache && chown 1000:1000 /b/cache && chmod 775 /b/cache'"
 fi
 K apply -f manifests/40-cache-server.yaml
+K apply -f manifests/41-cache-server-index.yaml
 
 # ---------------------------------------------------------------- hub mirror
 step "Docker Hub pull-through cache"

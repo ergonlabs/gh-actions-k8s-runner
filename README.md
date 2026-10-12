@@ -62,7 +62,7 @@ ARC needs **no ports, no Ingress, no NodePort** — it long-polls outbound only.
 ```
 manifests/       numbered, apply in order
   00-namespaces  10-controller  20-scale-set  21-scale-set-small  30-store-gc
-  35-store-gc-pressure  40-cache-server  45-hub-mirror  47-resource-sampler  50-node-tuning
+  35-store-gc-pressure  40-cache-server  41-cache-server-index  45-hub-mirror  47-resource-sampler  50-node-tuning
 runner-image/    Dockerfile for the custom runner image (+ resource-report/ hook + renderer)
 resource-report/ sampler.py (the DaemonSet's script) and action.yml (artifact upload action)
 host/            things that need root: iSCSI setup, sysctl drop-in, sudoers drop-in

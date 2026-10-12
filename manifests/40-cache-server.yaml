@@ -98,6 +98,9 @@ spec:
     # re-ran every 10 min: a self-sustaining crash loop (restarts every ~10m on
     # 2026-10-09, each killed container's last log line ~90s before an :x0
     # tick). 36 x 10s = 6 min lets it finish; a true wedge still recovers.
+    # The real cause of the long pass was a missing index (a full scan per
+    # row, ~130s even with nothing to delete), fixed 2026-10-12 by
+    # 41-cache-server-index.yaml. Keep this budget as a safety margin anyway.
     livenessProbe:
       httpGet:
         path: /health
