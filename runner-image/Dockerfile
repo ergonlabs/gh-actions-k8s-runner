@@ -15,7 +15,11 @@
 #   GitHub's real ubuntu-latest is a ~30 GB VM image from actions/runner-images
 #   and is not consumable as a container, so the supported approach is to extend
 #   the official ARC runner image with the packages you actually need.
-FROM ghcr.io/actions/actions-runner:latest
+#
+# Pinned since 2026-12-24: `latest` made an unrelated rebuild also pull in a new runner,
+# Docker CLI and buildx. Bump it on its own, and re-check the Runner.Worker.dll patch below.
+# GitHub stops sending jobs to runners that fall too far behind, so don't leave it for months.
+FROM ghcr.io/actions/actions-runner:2.337.0
 
 USER root
 
@@ -82,10 +86,9 @@ ARG KUSTOMIZE_VERSION=5.8.1
 ARG KIND_VERSION=0.32.0
 ARG YQ_VERSION=4.53.3
 ARG GO_VERSION=1.26.5
-# Not pinned upstream: kind-cluster-bootstrap installs via
-# `curl .../tilt/scripts/install.sh | bash`, which always grabs latest. Track
-# that here so the baked binary doesn't drift stale against new E2E runs.
-ARG TILT_VERSION=0.37.6
+# Keep equal to the TILT_VERSION fallback pin in sugarmaple-app's
+# kind-cluster-bootstrap action, which skips its download when tilt is on PATH.
+ARG TILT_VERSION=0.37.7
 
 RUN set -eux; \
     cd /tmp; \
@@ -115,7 +118,7 @@ RUN set -eux; \
     # kind-cluster-bootstrap's curl-install download every E2E job. checksum from
     # the release's own checksums.txt.
     curl -fsSL -o tilt.tar.gz "https://github.com/tilt-dev/tilt/releases/download/v${TILT_VERSION}/tilt.${TILT_VERSION}.linux.x86_64.tar.gz"; \
-    echo "e9672b8a18d43501f35dcfe98465969a7db0e436b36cf0c50c7e6f8d40de5fe6  tilt.tar.gz" | sha256sum -c -; \
+    echo "b695193fab68def8310cb971fa60bbe47ba0a782e24f54ebad287c13316a61b0  tilt.tar.gz" | sha256sum -c -; \
     tar xzf tilt.tar.gz tilt; \
     install -m 0755 tilt /usr/local/bin/tilt; \
     \
@@ -166,20 +169,52 @@ RUN set -eux; \
 # globally either; setup-go manages it per job.
 
 # ---------------------------------------------------------------------------
+# Node (for actions/setup-node) and pnpm, preloaded (2026-12-24).
+#
+# Node is laid out as a runner tool cache (<root>/node/<version>/x64 + x64.complete)
+# so setup-node finds it instead of downloading. It can NOT live in the runner's real
+# tool cache: that is _work/_tool, and _work is a per-pod hostPath mount that hides
+# anything baked there. start-runner.sh (below) symlinks it in at pod start instead.
+# Pointing RUNNER_TOOL_CACHE at the image was rejected: tools NOT baked in (setup-go,
+# ...) would then land in the writable layer on the host ROOT FS, which is what caused
+# the 2026-09-30 DiskPressure outage.
+#
+# NODE_VERSION must match sugarmaple-app's .nvmrc and PNPM_VERSION its packageManager;
+# on a mismatch jobs just fall back to downloading. Node is deliberately not on PATH.
+# pnpm is the standalone build (bundles its own runtime), so it works before setup-node.
+ARG NODE_VERSION=26.12.1
+ARG PNPM_VERSION=10.34.9
+RUN set -eux; \
+    cd /tmp; \
+    d="/opt/baked-tools/node/${NODE_VERSION}"; \
+    curl -fsSL -o node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz"; \
+    echo "6170b2d474e1c626f43cff3adc118df9fe3b573258a4fc3d850c8dbc6b079bbd  node.tar.xz" | sha256sum -c -; \
+    mkdir -p "$d/x64"; \
+    tar xJf node.tar.xz -C "$d/x64" --strip-components=1; \
+    touch "$d/x64.complete"; \
+    rm node.tar.xz; \
+    chown -R runner:runner /opt/baked-tools; \
+    "$d/x64/bin/node" --version; \
+    curl -fsSL -o /usr/local/bin/pnpm "https://github.com/pnpm/pnpm/releases/download/v${PNPM_VERSION}/pnpm-linux-x64"; \
+    echo "3ec79240658f0ee4e8977f21ee2c598c7a8b8d06b86dc564f2ec6cb099fd8ac2  /usr/local/bin/pnpm" | sha256sum -c -; \
+    chmod 0755 /usr/local/bin/pnpm; \
+    test "$(cd / && pnpm --version)" = "${PNPM_VERSION}"
+
+# ---------------------------------------------------------------------------
 # Playwright Chromium + OS deps, preloaded.
 #
 # e2e-cluster-bootstrap runs `playwright install --with-deps chromium` on
 # every E2E job — that downloads the Chromium build AND apt-get installs its
-# OS-level deps from scratch every time. Playwright's own install command is
-# cache-aware: it checks $PLAYWRIGHT_BROWSERS_PATH (default
-# $HOME/.cache/ms-playwright) for the exact browser revision tied to the
-# installed npm package version, and skips both the download and the apt-get
-# pass for anything already present at the matching revision. So pre-baking
-# it here needs NO workflow change — the runtime step becomes a fast no-op.
+# OS-level deps from scratch every time. The install command checks
+# $PLAYWRIGHT_BROWSERS_PATH (default $HOME/.cache/ms-playwright) for the exact
+# browser revision tied to the installed npm package version and skips the
+# DOWNLOAD when it matches. `--with-deps` is separate and runs apt every time
+# regardless (~57 s of a 76 s step in run 51597917960, 2026-12-24), so a
+# workflow only gets the full saving by dropping that flag.
 #
 # Version MUST match test/e2e/package.json in ergonlabs/sugarmaple-app
-# (pinned via pnpm-lock.yaml to playwright@1.62.1 as of 2026-09-15, bumped
-# from 1.60.0) — browser revisions are tied to the exact playwright version,
+# (pinned via pnpm-lock.yaml to playwright@1.65.2 as of 2026-12-24, bumped
+# from 1.62.1) — browser revisions are tied to the exact playwright version,
 # not just its major. If sugarmaple-app bumps this dependency, this cache
 # silently misses and the runtime step falls back to downloading fresh —
 # not just slower: that fallback does a real `apt-get update`, so it's also
@@ -187,12 +222,8 @@ RUN set -eux; \
 # github-cli.list note above — that's exactly how the 2026-09-15 drift
 # surfaced, as an E2E job failure that looked infra-unrelated at first).
 #
-# Node here is build-time-only, to run the playwright CLI once, and is
-# unrelated to the per-job Node that actions/setup-node installs from
-# .nvmrc (see the libatomic1 note above for why that one has to be
-# per-job). A standalone tarball (not apt's `nodejs` package) so there's no
-# large `node-*` library dependency tree to purge afterward — an earlier
-# apt-based version of this step took ~15 minutes just to uninstall.
+# The CLI is run once with the Node baked above and installed to a throwaway
+# prefix, so only the browsers and their OS libraries stay behind.
 #
 # The final chown MUST cover /home/runner/.cache itself, not just the
 # ms-playwright subdir under it. An earlier version only chowned
@@ -201,18 +232,14 @@ RUN set -eux; \
 # under .cache/ (e.g. Go's build cache) failed with
 # `mkdir /home/runner/.cache/go-build: permission denied`. Broke the
 # git-service Go quality gates job in production on 2026-08-14.
-ARG PLAYWRIGHT_VERSION=1.62.1
-ARG NODE_VERSION=24.19.0
+ARG PLAYWRIGHT_VERSION=1.65.2
 ENV PLAYWRIGHT_BROWSERS_PATH=/home/runner/.cache/ms-playwright
 RUN set -eux; \
     cd /tmp; \
-    curl -fsSL -o node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz"; \
-    echo "14b342e71204f811bde6153be8e04b62aef63c236fef92b55f9c83154b409647  node.tar.xz" | sha256sum -c -; \
-    mkdir -p /tmp/node && tar xJf node.tar.xz -C /tmp/node --strip-components=1; \
-    export PATH="/tmp/node/bin:$PATH"; \
-    npm install -g --prefix /tmp/node playwright@${PLAYWRIGHT_VERSION}; \
+    export PATH="/tmp/pw/bin:/opt/baked-tools/node/${NODE_VERSION}/x64/bin:$PATH"; \
+    npm install -g --prefix /tmp/pw --cache /tmp/npm-cache playwright@${PLAYWRIGHT_VERSION}; \
     playwright install --with-deps chromium; \
-    rm -rf /tmp/node.tar.xz /tmp/node; \
+    rm -rf /tmp/pw /tmp/npm-cache; \
     apt-get clean && rm -rf /var/lib/apt/lists/*; \
     chown -R runner:runner /home/runner/.cache
 
@@ -262,5 +289,10 @@ PY
 COPY resource-report/ /opt/resource-report/
 RUN chmod 0755 /opt/resource-report/*.sh /opt/resource-report/*.py \
     && python3 -m py_compile /opt/resource-report/render.py
+
+# Pod entrypoint (`command:` in both scale sets): links the baked tools into the
+# mounted _work/_tool, then execs the stock run.sh.
+COPY start-runner.sh /opt/arc/start-runner.sh
+RUN chmod 0755 /opt/arc /opt/arc/start-runner.sh
 
 USER runner

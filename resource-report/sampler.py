@@ -43,6 +43,8 @@ DOCKER_ROOT = os.path.join(HOST_CGROUP, "docker")  # where privileged dind's con
 PROC = os.environ.get("HOST_PROC", "/proc")  # hostPID: true, so this is the host's /proc
 DATA = os.environ.get("DATA_DIR", "/data")
 ARCHIVE = os.path.join(DATA, "_archive")
+# sda = root FS + k3s images (spinning disk), sdb = the arc-block iSCSI LUN
+DISKS = set(os.environ.get("DISKS", "sda,sdb").split(","))
 ARCHIVE_DAYS = int(os.environ.get("ARCHIVE_DAYS", "30"))
 # A pod's dir is only archived once it has stopped being written for this long AND an
 # individual GET confirms the pod is gone (same re-check-before-delete rule as store-gc).
@@ -188,6 +190,7 @@ def sample_cgroup(d):
     ev = kv(os.path.join(d, "memory.events"))
     mps, mpf = psi_total(os.path.join(d, "memory.pressure"))
     cps, _ = psi_total(os.path.join(d, "cpu.pressure"))
+    ios, iof = psi_total(os.path.join(d, "io.pressure"))
     return {
         "u": int(cs["usage_usec"]),
         "p": int(cs.get("nr_periods", 0)),
@@ -204,7 +207,25 @@ def sample_cgroup(d):
         "mps": mps,
         "mpf": mpf,
         "cps": cps,
+        "ios": ios,
+        "iof": iof,
     }
+
+
+def sample_disks():
+    """-> {dev: raw /proc/diskstats counters} for the whole disks in DISKS. "b" (ms the disk had
+    I/O in flight) differentiates to iostat's %util; 100% there means "never idle", which for
+    the iSCSI LUN is not the same as "at maximum throughput" — read it with "ios"/"iof"."""
+    out = {}
+    for line in read("/proc/diskstats").splitlines():
+        f = line.split()
+        if f[2] in DISKS:
+            out[f[2]] = {
+                "r": int(f[3]), "rs": int(f[5]), "rt": int(f[6]),    # reads, sectors, ms
+                "w": int(f[7]), "ws": int(f[9]), "wt": int(f[10]),   # writes, sectors, ms
+                "b": int(f[12]), "q": int(f[13]),                    # busy ms, weighted queue ms
+            }
+    return out
 
 
 def sample_node():
@@ -216,14 +237,20 @@ def sample_node():
     idle = cpu[3] + cpu[4]  # idle + iowait
     mps, mpf = psi_total("/proc/pressure/memory")
     cps, _ = psi_total("/proc/pressure/cpu")
+    ios, iof = psi_total("/proc/pressure/io")
     return {
         "mt": mi["MemTotal"],
         "ma": mi["MemAvailable"],
         "ct": sum(cpu[:8]),  # jiffies; guest time is already inside user/nice
         "ci": idle,
+        "cw": cpu[4],  # iowait alone; stays included in "ci" so older readers still work
         "mps": mps,
         "mpf": mpf,
         "cps": cps,
+        "ios": ios,
+        "iof": iof,
+        "la": float(read("/proc/loadavg").split()[0]),
+        "d": sample_disks(),
     }
 
 

@@ -39,7 +39,7 @@ spec:
     githubConfigSecret: arc-github-app
     runnerScaleSetName: ergonlabs-k8s
 
-    minRunners: 0
+    minRunners: 1
     # Was 12 (raised from 4 on 2026-08-13 for a ~100-job matrix). Dropped to 3 on
     # 2026-08-20 alongside adding 21-scale-set-small.yaml: sugarmaple-app's CI
     # (062 plan-4, 2026-08-19) collapsed the old workspace x task matrix and 3
@@ -86,7 +86,7 @@ spec:
             # ghcr.io/actions/actions-runner lacks libatomic1, which Node 26 needs.
             # Both this and the runner container MUST use the same image: the init
             # container copies /home/runner/externals out of it.
-            image: localhost:5001/ergonlabs/actions-runner:2026-09-30
+            image: localhost:5001/ergonlabs/actions-runner:2026-12-24
             command: ["cp"]
             args: ["-r", "-v", "/home/runner/externals/.", "/home/runner/tmpDir/"]
             env:
@@ -323,8 +323,8 @@ spec:
             # ghcr.io/actions/actions-runner lacks libatomic1, which Node 26 needs.
             # Both this and the runner container MUST use the same image: the init
             # container copies /home/runner/externals out of it.
-            image: localhost:5001/ergonlabs/actions-runner:2026-09-30
-            command: ["/home/runner/run.sh"]
+            image: localhost:5001/ergonlabs/actions-runner:2026-12-24
+            command: ["/opt/arc/start-runner.sh"]   # links baked Node into _work/_tool, then run.sh
             env:
               - name: POD_NAME
                 valueFrom:
