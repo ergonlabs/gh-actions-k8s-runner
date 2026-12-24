@@ -44,9 +44,11 @@ docker build -t localhost:5001/ergonlabs/actions-runner:$(date +%F) .
 docker push  localhost:5001/ergonlabs/actions-runner:$(date +%F)
 ```
 
-Then bump the tag in **two places** in `manifests/20-scale-set.yaml` (the `runner` container
-and `init-dind-externals` — they must match) and `RUNNER_IMAGE_TAG` in `config.env`, then
-`kubectl apply -f manifests/20-scale-set.yaml`.
+Then test it with `../scripts/smoke-image.sh localhost:5001/ergonlabs/actions-runner:<tag>` and
+roll it out with `../scripts/rollout-image.sh <tag>`, which edits the tag in all three places,
+applies both scale sets while CI is idle, and is also the way to go back to an older tag.
+
+`/opt/arc/tools.json` inside the image lists the tool versions it really holds.
 
 Always a date tag, never `:latest`, so running pods don't change underneath you.
 

@@ -93,7 +93,7 @@ kubectl patch autoscalingrunnerset "$RUNNER_SCALE_SET_NAME" -n arc-runners --typ
   -p '{"spec":{"minRunners":1}}' >/dev/null 2>&1
 POD=""
 for _ in $(seq 1 60); do
-  POD=$(kubectl get pods -n arc-runners --no-headers 2>/dev/null | grep 'runner-' | grep '4/4 *Running' | awk '{print $1}' | head -1)
+  POD=$(kubectl get pods -n arc-runners --no-headers --sort-by=.metadata.creationTimestamp 2>/dev/null | grep 'runner-' | grep '4/4 *Running' | awk '{print $1}' | tail -1)
   [ -n "$POD" ] && break; sleep 5
 done
 
@@ -114,6 +114,8 @@ else
     || bad "GOROOT is set to '$GR' — this breaks every job using actions/setup-go (findings #14)"
   chk "helm is 3.x not 4.x (hosted-image parity)"       'helm version --short' 'v3\.'
   chk "kubectl present"                                  'kubectl version --client=true 2>/dev/null | head -1' 'Client Version'
+  chk "tool list present in the image"                   'jq -r .schemaVersion /opt/arc/tools.json' '^1'
+  chk "baked go, node and kind linked into the tool cache" 'cd /home/runner/_work/_tool && ls -d go/*/x64.complete node/*/x64.complete kind/*/amd64/kind/bin/kind | wc -l' '^3'
   chk "libatomic present (Node 26 needs it)"             'ldconfig -p | grep -c libatomic.so.1' '[1-9]'
   chk "/dev/shm > 64M (Chromium stability)"              'df -h /dev/shm | tail -1 | awk "{print \$2}"' '[0-9]G'
   chk "_work on block device, NOT nfs"                   'df -h /home/runner/_work | tail -1 | awk "{print \$1}"' '^/dev/'

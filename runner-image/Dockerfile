@@ -80,36 +80,36 @@ RUN set -eux; \
 # The base image already provides docker + buildx v0.35.0, which also matches.
 # Deliberately NOT installed: minikube, podman, buildah, skopeo — large, and
 # redundant here since every runner pod already has dind and buildkitd sidecars.
+#
+# Every *_SHA256 is the vendor's published checksum for the version above it; keep each
+# pair together, because the automatic image build rewrites both.
 ARG HELM_VERSION=3.21.3
+ARG HELM_SHA256=15e041a93a590dce8100f39385cd98c84a765c9e36aeeb9e2dc6ff9e4769e2e0
 ARG KUBECTL_VERSION=1.36.2
+ARG KUBECTL_SHA256=1e9045ec32bea85da43de85f0065358529ea7c7a152eca78154fba5b58c27d82
 ARG KUSTOMIZE_VERSION=5.8.1
-ARG KIND_VERSION=0.32.0
 ARG YQ_VERSION=4.53.3
-ARG GO_VERSION=1.26.5
 # Keep equal to the TILT_VERSION fallback pin in sugarmaple-app's
 # kind-cluster-bootstrap action, which skips its download when tilt is on PATH.
 ARG TILT_VERSION=0.37.7
+ARG TILT_SHA256=b695193fab68def8310cb971fa60bbe47ba0a782e24f54ebad287c13316a61b0
 
 RUN set -eux; \
     cd /tmp; \
     # helm — checksum published by the vendor, so verify it
     curl -fsSL -o helm.tgz "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz"; \
-    echo "15e041a93a590dce8100f39385cd98c84a765c9e36aeeb9e2dc6ff9e4769e2e0  helm.tgz" | sha256sum -c -; \
+    echo "${HELM_SHA256}  helm.tgz" | sha256sum -c -; \
     tar xzf helm.tgz linux-amd64/helm --strip-components=1; \
     install -m 0755 helm /usr/local/bin/helm; \
     \
     # kubectl — checksum published by the vendor, so verify it
     curl -fsSL -o kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/amd64/kubectl"; \
-    echo "1e9045ec32bea85da43de85f0065358529ea7c7a152eca78154fba5b58c27d82  kubectl" | sha256sum -c -; \
+    echo "${KUBECTL_SHA256}  kubectl" | sha256sum -c -; \
     install -m 0755 kubectl /usr/local/bin/kubectl; \
     \
     curl -fsSL -o kustomize.tgz "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"; \
     tar xzf kustomize.tgz kustomize; \
     install -m 0755 kustomize /usr/local/bin/kustomize; \
-    \
-    # kind can create throwaway clusters in CI using the dind sidecar
-    curl -fsSL -o kind "https://github.com/kubernetes-sigs/kind/releases/download/v${KIND_VERSION}/kind-linux-amd64"; \
-    install -m 0755 kind /usr/local/bin/kind; \
     \
     curl -fsSL -o yq "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_amd64"; \
     install -m 0755 yq /usr/local/bin/yq; \
@@ -118,13 +118,50 @@ RUN set -eux; \
     # kind-cluster-bootstrap's curl-install download every E2E job. checksum from
     # the release's own checksums.txt.
     curl -fsSL -o tilt.tar.gz "https://github.com/tilt-dev/tilt/releases/download/v${TILT_VERSION}/tilt.${TILT_VERSION}.linux.x86_64.tar.gz"; \
-    echo "b695193fab68def8310cb971fa60bbe47ba0a782e24f54ebad287c13316a61b0  tilt.tar.gz" | sha256sum -c -; \
+    echo "${TILT_SHA256}  tilt.tar.gz" | sha256sum -c -; \
     tar xzf tilt.tar.gz tilt; \
     install -m 0755 tilt /usr/local/bin/tilt; \
     \
-    rm -rf /tmp/helm.tgz /tmp/helm /tmp/kubectl /tmp/kustomize.tgz /tmp/kustomize /tmp/kind /tmp/yq /tmp/tilt.tar.gz /tmp/tilt; \
+    rm -rf /tmp/helm.tgz /tmp/helm /tmp/kubectl /tmp/kustomize.tgz /tmp/kustomize /tmp/yq /tmp/tilt.tar.gz /tmp/tilt; \
     helm version --short; kubectl version --client=true 2>/dev/null | head -1; \
-    kustomize version; kind version; yq --version; tilt version
+    kustomize version; yq --version; tilt version
+
+# ---------------------------------------------------------------------------
+# Node (for actions/setup-node) and pnpm, preloaded (2026-12-24).
+#
+# Keep this block BEFORE Go and kind: its ownership step covers all of /opt/baked-tools
+# and would copy their files into a second layer.
+#
+# Node is laid out as a runner tool cache (<root>/node/<version>/x64 + x64.complete)
+# so setup-node finds it instead of downloading. It can NOT live in the runner's real
+# tool cache: that is _work/_tool, and _work is a per-pod hostPath mount that hides
+# anything baked there. start-runner.sh (below) symlinks it in at pod start instead.
+# Pointing RUNNER_TOOL_CACHE at the image was rejected: tools NOT baked in (setup-go,
+# ...) would then land in the writable layer on the host ROOT FS, which is what caused
+# the 2026-09-30 DiskPressure outage.
+#
+# NODE_VERSION must match sugarmaple-app's .nvmrc and PNPM_VERSION its packageManager;
+# on a mismatch jobs just fall back to downloading. Node is deliberately not on PATH.
+# pnpm is the standalone build (bundles its own runtime), so it works before setup-node.
+ARG NODE_VERSION=26.12.1
+ARG NODE_SHA256=6170b2d474e1c626f43cff3adc118df9fe3b573258a4fc3d850c8dbc6b079bbd
+ARG PNPM_VERSION=10.34.9
+ARG PNPM_SHA256=3ec79240658f0ee4e8977f21ee2c598c7a8b8d06b86dc564f2ec6cb099fd8ac2
+RUN set -eux; \
+    cd /tmp; \
+    d="/opt/baked-tools/node/${NODE_VERSION}"; \
+    curl -fsSL -o node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz"; \
+    echo "${NODE_SHA256}  node.tar.xz" | sha256sum -c -; \
+    mkdir -p "$d/x64"; \
+    tar xJf node.tar.xz -C "$d/x64" --strip-components=1; \
+    touch "$d/x64.complete"; \
+    rm node.tar.xz; \
+    chown -R runner:runner /opt/baked-tools; \
+    "$d/x64/bin/node" --version; \
+    curl -fsSL -o /usr/local/bin/pnpm "https://github.com/pnpm/pnpm/releases/download/v${PNPM_VERSION}/pnpm-linux-x64"; \
+    echo "${PNPM_SHA256}  /usr/local/bin/pnpm" | sha256sum -c -; \
+    chmod 0755 /usr/local/bin/pnpm; \
+    test "$(cd / && pnpm --version)" = "${PNPM_VERSION}"
 
 # ---------------------------------------------------------------------------
 # Go.
@@ -142,16 +179,22 @@ RUN set -eux; \
 # dedicated "git-service Go quality gates" job passed, because it *does* use
 # actions/setup-go; only the cross-workspace typecheck depended on the default Go.
 #
-# 1.26.5 is the newest of the three Go versions the hosted image caches
-# (1.24.13 / 1.25.12 / 1.26.5), i.e. what `go` resolves to on ubuntu-latest.
+# GO_VERSION tracks apps/git-service/go.mod. Laid out as a runner tool cache, like Node
+# above, because setup-go only looks there: a Go in /usr/local was never reused, and the
+# git-service job spent 46 s downloading one (run 51660706786, 2026-12-24).
+ARG GO_VERSION=1.27.5
+ARG GO_SHA256=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
 RUN set -eux; \
     cd /tmp; \
+    d="/opt/baked-tools/go/${GO_VERSION}"; \
     curl -fsSL -o go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz"; \
-    echo "5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053  go.tgz" | sha256sum -c -; \
-    tar -C /usr/local -xzf go.tgz; \
+    echo "${GO_SHA256}  go.tgz" | sha256sum -c -; \
+    mkdir -p "$d/x64"; \
+    tar -C "$d/x64" --strip-components=1 --no-same-owner -xzf go.tgz; \
+    touch "$d/x64.complete"; \
     rm -f go.tgz; \
-    ln -s /usr/local/go/bin/go /usr/local/bin/go; \
-    ln -s /usr/local/go/bin/gofmt /usr/local/bin/gofmt; \
+    ln -s "$d/x64/bin/go" /usr/local/bin/go; \
+    ln -s "$d/x64/bin/gofmt" /usr/local/bin/gofmt; \
     go version
 #
 # DO NOT set ENV GOROOT here.
@@ -169,36 +212,45 @@ RUN set -eux; \
 # globally either; setup-go manages it per job.
 
 # ---------------------------------------------------------------------------
-# Node (for actions/setup-node) and pnpm, preloaded (2026-12-24).
+# kind (with the kubectl that helm/kind-action pairs with it), Doppler CLI, golangci-lint.
 #
-# Node is laid out as a runner tool cache (<root>/node/<version>/x64 + x64.complete)
-# so setup-node finds it instead of downloading. It can NOT live in the runner's real
-# tool cache: that is _work/_tool, and _work is a per-pod hostPath mount that hides
-# anything baked there. start-runner.sh (below) symlinks it in at pod start instead.
-# Pointing RUNNER_TOOL_CACHE at the image was rejected: tools NOT baked in (setup-go,
-# ...) would then land in the writable layer on the host ROOT FS, which is what caused
-# the 2026-09-30 DiskPressure outage.
+# kind-action looks for exactly <tool cache>/kind/v<version>/amd64/{kind,kubectl}/bin and
+# skips both downloads when they exist. KIND_VERSION and KIND_KUBECTL_VERSION must equal the
+# defaults in kind.sh at the kind-action commit sugarmaple-app pins. KIND_KUBECTL is
+# separate from KUBECTL_VERSION, which is what plain `kubectl` resolves to.
 #
-# NODE_VERSION must match sugarmaple-app's .nvmrc and PNPM_VERSION its packageManager;
-# on a mismatch jobs just fall back to downloading. Node is deliberately not on PATH.
-# pnpm is the standalone build (bundles its own runtime), so it works before setup-node.
-ARG NODE_VERSION=26.12.1
-ARG PNPM_VERSION=10.34.9
+# The Doppler and golangci-lint actions always download, so those two are only reused by
+# steps that call the binary on PATH (for golangci-lint-action: install-mode: none).
+ARG KIND_VERSION=0.33.0
+ARG KIND_SHA256=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+ARG KIND_KUBECTL_VERSION=1.37.1
+ARG KIND_KUBECTL_SHA256=65691ff77eb6fa44c908b77a1082c9f092c3b9733b5cefabec0d1104890e21a8
+ARG DOPPLER_VERSION=3.77.1
+ARG DOPPLER_SHA256=001f89a42629f9cb827cd86683c4c2dbf87c6299a8d6130643b98044bf5ed80a
+ARG GOLANGCI_LINT_VERSION=2.15.0
+ARG GOLANGCI_LINT_SHA256=9b7fe6a6bf6334b98decf8d86b11415ea7889afdabdd1959fdce23af2a9ebcea
 RUN set -eux; \
     cd /tmp; \
-    d="/opt/baked-tools/node/${NODE_VERSION}"; \
-    curl -fsSL -o node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz"; \
-    echo "6170b2d474e1c626f43cff3adc118df9fe3b573258a4fc3d850c8dbc6b079bbd  node.tar.xz" | sha256sum -c -; \
-    mkdir -p "$d/x64"; \
-    tar xJf node.tar.xz -C "$d/x64" --strip-components=1; \
-    touch "$d/x64.complete"; \
-    rm node.tar.xz; \
-    chown -R runner:runner /opt/baked-tools; \
-    "$d/x64/bin/node" --version; \
-    curl -fsSL -o /usr/local/bin/pnpm "https://github.com/pnpm/pnpm/releases/download/v${PNPM_VERSION}/pnpm-linux-x64"; \
-    echo "3ec79240658f0ee4e8977f21ee2c598c7a8b8d06b86dc564f2ec6cb099fd8ac2  /usr/local/bin/pnpm" | sha256sum -c -; \
-    chmod 0755 /usr/local/bin/pnpm; \
-    test "$(cd / && pnpm --version)" = "${PNPM_VERSION}"
+    d="/opt/baked-tools/kind/v${KIND_VERSION}/amd64"; \
+    mkdir -p "$d/kind/bin" "$d/kubectl/bin"; \
+    curl -fsSL -o kind "https://github.com/kubernetes-sigs/kind/releases/download/v${KIND_VERSION}/kind-linux-amd64"; \
+    echo "${KIND_SHA256}  kind" | sha256sum -c -; \
+    install -m 0755 kind "$d/kind/bin/kind"; \
+    curl -fsSL -o kubectl "https://dl.k8s.io/release/v${KIND_KUBECTL_VERSION}/bin/linux/amd64/kubectl"; \
+    echo "${KIND_KUBECTL_SHA256}  kubectl" | sha256sum -c -; \
+    install -m 0755 kubectl "$d/kubectl/bin/kubectl"; \
+    ln -s "$d/kind/bin/kind" /usr/local/bin/kind; \
+    curl -fsSL -o doppler.tgz "https://github.com/DopplerHQ/cli/releases/download/${DOPPLER_VERSION}/doppler_${DOPPLER_VERSION}_linux_amd64.tar.gz"; \
+    echo "${DOPPLER_SHA256}  doppler.tgz" | sha256sum -c -; \
+    tar xzf doppler.tgz doppler; \
+    install -m 0755 doppler /usr/local/bin/doppler; \
+    g="golangci-lint-${GOLANGCI_LINT_VERSION}-linux-amd64"; \
+    curl -fsSL -o gcl.tgz "https://github.com/golangci/golangci-lint/releases/download/v${GOLANGCI_LINT_VERSION}/$g.tar.gz"; \
+    echo "${GOLANGCI_LINT_SHA256}  gcl.tgz" | sha256sum -c -; \
+    tar xzf gcl.tgz "$g/golangci-lint" --strip-components=1; \
+    install -m 0755 golangci-lint /usr/local/bin/golangci-lint; \
+    rm -f kind kubectl doppler.tgz doppler gcl.tgz golangci-lint; \
+    kind version; "$d/kubectl/bin/kubectl" version --client=true; doppler --version; golangci-lint version
 
 # ---------------------------------------------------------------------------
 # Playwright Chromium + OS deps, preloaded.
@@ -294,5 +346,11 @@ RUN chmod 0755 /opt/resource-report/*.sh /opt/resource-report/*.py \
 # mounted _work/_tool, then execs the stock run.sh.
 COPY start-runner.sh /opt/arc/start-runner.sh
 RUN chmod 0755 /opt/arc /opt/arc/start-runner.sh
+
+# /opt/arc/tools.json: what this image really holds, read back from the tools themselves.
+# sugarmaple-app's CI compares it with the versions it needs. `tools` lists what is present,
+# `default` what runs from PATH. Readers must ignore unknown keys.
+COPY write-tools-json.py /opt/arc/write-tools-json.py
+RUN PLAYWRIGHT_VERSION=${PLAYWRIGHT_VERSION} python3 /opt/arc/write-tools-json.py
 
 USER runner

@@ -63,9 +63,11 @@ These are not generic platitudes — each one caught a real bug in this project:
 
 ## Changing the runner image
 
-Two places reference the tag in `manifests/20-scale-set.yaml` — the `runner` container **and**
-`init-dind-externals`. They must match; the init container copies `/home/runner/externals` out
-of the same image.
+1. Build and push with a new date tag (docs/runbook.md, "Rebuilding the runner image").
+2. `scripts/smoke-image.sh <image>` runs the real CI actions against it with networking off.
+3. `scripts/rollout-image.sh <tag>` changes the tag in all three places (two in
+   `manifests/20-scale-set.yaml`, one in `21-scale-set-small.yaml`) and applies it, only while
+   CI is idle. Then run `scripts/verify.sh` and commit. Undo: same command, previous tag.
 
 Always use a date tag, never `:latest`, so running pods don't change underneath you.
 
