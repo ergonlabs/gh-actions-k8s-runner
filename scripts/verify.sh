@@ -93,14 +93,14 @@ kubectl patch autoscalingrunnerset "$RUNNER_SCALE_SET_NAME" -n arc-runners --typ
   -p '{"spec":{"minRunners":1}}' >/dev/null 2>&1
 POD=""
 for _ in $(seq 1 60); do
-  POD=$(kubectl get pods -n arc-runners --no-headers 2>/dev/null | grep 'runner-' | grep '3/3 *Running' | awk '{print $1}' | head -1)
+  POD=$(kubectl get pods -n arc-runners --no-headers 2>/dev/null | grep 'runner-' | grep '4/4 *Running' | awk '{print $1}' | head -1)
   [ -n "$POD" ] && break; sleep 5
 done
 
 if [ -z "$POD" ]; then
-  bad "no runner pod reached 3/3 Running in 5min"
+  bad "no runner pod reached 4/4 Running in 5min"
 else
-  ok "runner pod $POD is 3/3 Running"
+  ok "runner pod $POD is 4/4 Running"
   chk() { # description, command, expected-substring
     out=$(kubectl exec -n arc-runners "$POD" -c runner -- sh -c "$2" 2>/dev/null)
     echo "$out" | grep -q "$3" && ok "$1 ($out)" || bad "$1 — got: ${out:-<empty>}"
