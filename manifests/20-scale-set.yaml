@@ -131,11 +131,16 @@ spec:
                 # a large-pool slot while an E2E job sat queued. This container is the only
                 # dockerd in the pod, so at its start any pid file here is stale.
                 rm -f /var/run/docker.pid /var/run/docker/containerd/containerd.pid
+                # --mtu must match the pod's own eth0 (flannel: 1450). Docker's default of
+                # 1500 makes containers advertise packets the pod link can't carry; servers
+                # that don't adapt then hang mid-TLS (api.github.com at 48.202.248.39,
+                # findings #19). kind copies this value to its own network.
                 trap 'kill -TERM "$child" 2>/dev/null' TERM INT
                 dockerd \
                   --host=unix:///var/run/docker.sock \
                   --group="$DOCKER_GROUP_GID" \
                   --data-root=/var/lib/docker \
+                  --mtu=1450 \
                   --registry-mirror=http://arc-hub-mirror.arc-runners.svc.cluster.local:5000 \
                   2>&1 | tee -a /dind-logs/dockerd.log &
                 child=$!

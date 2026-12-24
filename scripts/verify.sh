@@ -159,6 +159,12 @@ else
   echo "$BK" | grep -q 'arc-hub-mirror' \
     && ok "buildkitd mirror config mounted" || bad "buildkitd config missing arc-hub-mirror (ConfigMap not mounted?)"
 
+  # docker0 larger than the pod's eth0 makes some TLS connections hang (findings #19).
+  MTUS=$(kubectl exec -n arc-runners "$POD" -c dind -- sh -c 'cat /sys/class/net/eth0/mtu /sys/class/net/docker0/mtu' 2>/dev/null | tr '\n' ' ')
+  read -r ETH_MTU DOCKER_MTU <<<"$MTUS"
+  [ -n "$DOCKER_MTU" ] && [ "$DOCKER_MTU" -le "$ETH_MTU" ] \
+    && ok "docker0 MTU $DOCKER_MTU fits pod eth0 MTU $ETH_MTU" || bad "docker0 MTU '${DOCKER_MTU:-?}' exceeds pod eth0 MTU '${ETH_MTU:-?}' — some TLS connections will hang"
+
   # dind's own log must be landing on the LUN (durable across pod deletion),
   # not just going to container stdout — findings: node-level /var/log/pods
   # is deleted essentially in sync with the pod, so this is the only copy

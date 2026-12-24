@@ -565,6 +565,25 @@ after the fix: `SEARCH cache_entries USING INDEX arc_infra_idx_cache_entries_loc
 (the chart has no initContainers hook). The liveness budget in `40-cache-server.yaml` (36 × 10s)
 stays as a safety margin. Drop the CronJob once upstream adds its own index.
 
+## 19. dind's default MTU (1500) is larger than the pod link (1450), so some servers hang
+
+**Symptom.** Calls from inside the E2E kind cluster to api.github.com occasionally hang for
+130-190 s, then fail with `ECONNRESET`. The socket is ESTABLISHED with empty queues and no
+retransmits, so it looks like GitHub went silent. The same request from the host always works.
+
+**Cause.** The runner pod's `eth0` is 1450 (flannel), but `dockerd` defaults to 1500 and kind copies
+that. Containers advertise a 1460-byte MSS, so full-size replies don't fit the pod link and are
+dropped. Most servers adapt; 48.202.248.39, which api.github.com resolved to in about 1 of 5 probes,
+didn't.
+
+**Evidence (2026-12-24).** A container on a 1450 network advertising 1460 hung 5/5 against
+48.202.248.39 and worked 5/5 against 140.82.112.6; advertising 1410 it worked. In CI, with kind at
+1450, org-service's calls to 48.202.248.39 took 0.14-0.22 s.
+
+**What we did.** `--mtu=1450` on dockerd in `20-scale-set.yaml`; `verify.sh` checks docker0 against
+the pod's `eth0`. The flag covers the default bridge, and kind copies it. Other user-defined Docker
+networks don't inherit it: set `com.docker.network.driver.mtu` on those.
+
 ## 13. Things that look like problems but aren't
 
 - **`docker system prune` frees nothing.** On a box like this Docker reports 0 B reclaimable
