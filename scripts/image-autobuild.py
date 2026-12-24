@@ -111,11 +111,12 @@ def wanted_from_app():
     run(["git", "-C", APP, "reset", "-q", "--hard", "FETCH_HEAD"])
     if not (APP / LIST).exists():
         return None
-    # The repo's code runs without network, secrets or write access.
+    # The repo's code runs without network, secrets or write access. (No no-new-privileges:
+    # with the snap docker every exec then fails with "operation not permitted".)
     image = f"{REPO}:{live_tag()}"
     node = "exec $(ls -d /opt/baked-tools/node/*/x64/bin/node | tail -n1) "
     return run(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
-                "--security-opt", "no-new-privileges", "--memory", "512m", "--pids-limit", "100",
+                "--memory", "512m", "--pids-limit", "100",
                 "-v", f"{APP}:/repo:ro", "-w", "/repo", "--entrypoint", "sh", image, "-c", node + LIST], timeout=120)
 
 
