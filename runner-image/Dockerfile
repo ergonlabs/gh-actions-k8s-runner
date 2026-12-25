@@ -19,7 +19,7 @@
 # Pinned since 2026-12-24: `latest` made an unrelated rebuild also pull in a new runner,
 # Docker CLI and buildx. Bump it on its own, and re-check the Runner.Worker.dll patch below.
 # GitHub stops sending jobs to runners that fall too far behind, so don't leave it for months.
-FROM ghcr.io/actions/actions-runner:2.337.0
+FROM ghcr.io/actions/actions-runner:2.339.1
 
 USER root
 
