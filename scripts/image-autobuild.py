@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Build and test a new runner image when sugarmaple-app's tool versions change.
+"""Build and test a new runner image when sugarmaple-app's tool versions change or GitHub
+releases a new actions-runner (it stops sending jobs to old ones: outage of 2026-12-25).
 
-Runs from cron on the server. Reads the version list from sugarmaple-app's main, compares
-it with runner-image/Dockerfile on arc-infra's main and, if they differ, builds and
+Runs from cron on the server. Reads the version list from sugarmaple-app's main and the
+latest actions/runner release, compares them with runner-image/Dockerfile on arc-infra's
+main and, if they differ, builds and
 smoke-tests an image, pushes it to the local registry and commits the Dockerfile to branch
 image/<tag>. It NEVER changes the live image: it sends Stefan a Slack message, and after
 their yes someone merges the branch and runs scripts/rollout-image.sh <tag>.
 
   image-autobuild.py                 normal run
   image-autobuild.py --check         only say what would change
-  image-autobuild.py --trial FILE    use FILE as the version list; build and test, but do
-                                     not push, commit or send anything
+  image-autobuild.py --trial FILE    use FILE as the version list (it may also have a top-level
+                                     "runner" version); build and test, but do not push,
+                                     commit or send anything
 """
-import argparse, datetime, fcntl, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.request
+import argparse, datetime, fcntl, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 HOME = pathlib.Path.home()
 INFRA = pathlib.Path(__file__).resolve().parent.parent
@@ -25,6 +28,7 @@ LIST = "scripts/runner-tools.mjs"
 REPO = "localhost:5001/ergonlabs/actions-runner"
 MIN_FREE_GB = 10  # kubelet starts evicting runners below 5% (~5 GB)
 MAX_TRIES = 3
+RUNNER = "actions-runner"  # the name used in messages, next to the tool names
 VERSION = re.compile(r"\d{1,4}\.\d{1,4}\.\d{1,4}")
 SHA = re.compile(r"[0-9a-f]{64}")
 
@@ -157,6 +161,42 @@ def live_tag():
     return re.search(rf"image: {re.escape(REPO)}:(\S+)", text)[1]
 
 
+# --- the actions-runner base image ----------------------------------------------------------
+RUNNER_IMAGE = "actions/actions-runner"
+RUNNER_FROM = re.compile(rf"^FROM ghcr\.io/{RUNNER_IMAGE}:(\S+)$", re.M)
+
+
+def runner_version(dockerfile):
+    m = RUNNER_FROM.findall(dockerfile)
+    if len(m) != 1 or not VERSION.fullmatch(m[0]):
+        raise Stop("expected exactly one pinned actions-runner `FROM` line in the Dockerfile")
+    return m[0]
+
+
+def latest_runner():
+    """GitHub's latest stable runner, or None while its container image is not published yet."""
+    v = json.loads(fetch("https://api.github.com/repos/actions/runner/releases/latest"))["tag_name"].removeprefix("v")
+    if not VERSION.fullmatch(v):
+        raise Stop("the latest actions/runner release has an unusable version")
+    token = json.loads(fetch(f"https://ghcr.io/token?service=ghcr.io&scope=repository:{RUNNER_IMAGE}:pull"))["token"]
+    req = urllib.request.Request(f"https://ghcr.io/v2/{RUNNER_IMAGE}/manifests/{v}", method="HEAD", headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"})
+    try:
+        urllib.request.urlopen(req, timeout=30).close()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise Stop(f"could not look up the actions-runner {v} image: {e}")
+    except OSError as e:
+        raise Stop(f"could not look up the actions-runner {v} image: {e}")
+    return v
+
+
+def newer(a, b):
+    return tuple(map(int, a.split("."))) > tuple(map(int, b.split(".")))
+
+
 # --- preconditions --------------------------------------------------------------------------
 def ci_busy():
     out = run(["kubectl", "get", "ephemeralrunner", "-n", "arc-runners", "-o",
@@ -197,6 +237,9 @@ def build(changes, trial):
         path = tree / "runner-image/Dockerfile"
         text = path.read_text()
         for name, (_, new) in changes.items():
+            if name == RUNNER:
+                text = RUNNER_FROM.sub(f"FROM ghcr.io/{RUNNER_IMAGE}:{new}", text)
+                continue
             prefix, sha = TOOLS[name]
             text = set_arg(text, f"{prefix}_VERSION", new)
             if sha:
@@ -270,14 +313,23 @@ def main():
         listing = pathlib.Path(a.trial).read_text() if a.trial else wanted_from_app()
         if listing is None:
             if quiet or not state.get("waiting"):
-                log(f"{LIST} is not on sugarmaple-app's main yet; nothing to do")
+                log(f"{LIST} is not on sugarmaple-app's main yet; checking only the actions-runner version")
             if not quiet:
                 save(waiting=True)
-            return
-        want = parse(listing)
+        want = parse(listing) if listing is not None else {}
         run(["git", "-C", INFRA, "fetch", "-q", "origin", "main"])
         dockerfile = run(["git", "-C", INFRA, "show", "origin/main:runner-image/Dockerfile"])
         changes = {n: (cur, v) for n, v in want.items() if (cur := arg(dockerfile, f"{TOOLS[n][0]}_VERSION")) != v}
+        current = runner_version(dockerfile)
+        if a.trial:
+            runner = json.loads(listing).get("runner", current)
+            if not VERSION.fullmatch(runner):
+                raise Stop("the trial file has an unusable runner version")
+        else:
+            latest = latest_runner()
+            runner = latest if latest and newer(latest, current) else current
+        if runner != current:
+            changes[RUNNER] = (current, runner)
         if quiet:
             log("changes:", {n: f"{o} -> {v}" for n, (o, v) in changes.items()} or "none")
             if a.trial and changes:
@@ -312,7 +364,8 @@ def main():
         save(failed={"key": key, "tries": tries, "error": str(e)})
         if tries == MAX_TRIES:
             notify(f"The automatic CI runner image build on `server` failed {MAX_TRIES} times: {e}\n"
-                  "CI still works on the current image; it just downloads the newer tools itself.")
+                  "The live image is unchanged. If this is about actions-runner, fix it within weeks: "
+                  "GitHub stops sending jobs to old versions.")
 
 
 if __name__ == "__main__":

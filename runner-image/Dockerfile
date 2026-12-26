@@ -18,7 +18,8 @@
 #
 # Pinned since 2026-12-24: `latest` made an unrelated rebuild also pull in a new runner,
 # Docker CLI and buildx. Bump it on its own, and re-check the Runner.Worker.dll patch below.
-# GitHub stops sending jobs to runners that fall too far behind, so don't leave it for months.
+# GitHub stops sending jobs to runners that fall too far behind (2.337.0 lasted 4 months; the
+# large pool went down on 2026-12-25). scripts/image-autobuild.py proposes each new release.
 FROM ghcr.io/actions/actions-runner:2.339.1
 
 USER root

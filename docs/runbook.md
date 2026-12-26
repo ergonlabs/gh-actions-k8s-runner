@@ -59,7 +59,9 @@ If the build fails on the cache-patch assertion, a new runner release changed
 
 `scripts/image-autobuild.py` runs from the operator's crontab every 30 minutes. It reads the tool
 versions sugarmaple-app's `main` needs (`node scripts/runner-tools.mjs`, run in a container with no
-network, over a read-only deploy key) and compares them with the ARGs in the Dockerfile. If they differ
+network, over a read-only deploy key) and the latest stable `actions/runner` release, and compares them
+with the ARGs and the `FROM` line in the Dockerfile. The runner only ever moves up, and only once its
+container image is published. If anything differs
 and CI is idle, it builds, smoke-tests and pushes an image, commits the Dockerfile to branch
 `image/<tag>` and sends a Slack message. **It never changes the live image.** To put one live, merge
 that branch into `main` (rebase it first if `main` has moved), run `scripts/rollout-image.sh <tag>` and
@@ -67,9 +69,14 @@ that branch into `main` (rebase it first if `main` has moved), run `scripts/roll
 
 `--check` says what would change; `--trial FILE` builds and tests from a version list in FILE and
 publishes nothing. Working folder, logs and state: `~/image-autobuild`. After three failures on the
-same change it sends one message and stops until the list or the Dockerfile changes. The base runner
-image, kubectl on PATH, kustomize, yq and gh are not covered; bump those by hand. Each build leaves up
+same change it sends one message and stops until the list or the Dockerfile changes. kubectl on PATH,
+kustomize, yq and gh are not covered; bump those by hand. Each build leaves up
 to ~2 GB of build cache on the root disk, and a build needs 10 GB free.
+
+**Don't leave a new actions-runner image waiting.** GitHub refuses old runners: 2.337.0 stopped working
+about four months after its release, and ARC then set the scale set to phase `Outdated` and removed its
+listener, so its jobs were never picked up (2026-12-25). Rolling out an image with a newer runner brings the
+listener back; rolling back to an older image does not.
 
 ### Keeping up with hosted-runner tooling
 
