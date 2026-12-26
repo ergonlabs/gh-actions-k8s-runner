@@ -51,7 +51,8 @@ t "kubectl, kustomize, yq, tilt, gh, jq run" bash -c 'kubectl version --client=t
 S=$(find "$PLAYWRIGHT_BROWSERS_PATH" -type f -perm -u+x \( -name chrome-headless-shell -o -name headless_shell \) | head -1)
 t "Chromium renders a page" bash -c "'$S' --no-sandbox --dump-dom 'data:text/html,<p>smoke</p>' | grep -q smoke"
 t "cache redirect patch present" python3 -c 'import sys;d=open("/home/runner/bin/Runner.Worker.dll","rb").read();sys.exit(d.count("ACTIONS_RESULTS_ORL".encode("utf-16-le"))!=1)'
-t "actions-runner $(/home/runner/bin/Runner.Listener --version 2>&1 | tail -1) starts" bash -c '/home/runner/bin/Runner.Listener --version | grep -qxE "[0-9]+\.[0-9]+\.[0-9]+"'
+R=$(/home/runner/bin/Runner.Listener --version 2>&1 | grep -xE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+t "actions-runner ${R:-(no version)} starts" test -n "$R"
 t "GOROOT is not set" bash -c '[ -z "${GOROOT+x}" ]'
 exit $fail
 IN
