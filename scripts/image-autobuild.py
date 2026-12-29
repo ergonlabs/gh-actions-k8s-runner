@@ -6,8 +6,9 @@ Runs from cron on the server. Reads the version list from sugarmaple-app's main 
 latest actions/runner release, compares them with runner-image/Dockerfile on arc-infra's
 main and, if they differ, builds and
 smoke-tests an image, pushes it to the local registry and commits the Dockerfile to branch
-image/<tag>. It NEVER changes the live image: it sends Stefan a Slack message, and after
-their yes someone merges the branch and runs scripts/rollout-image.sh <tag>.
+image/<tag>. When CI is idle it then puts the image live (Stefan's decision, 2026-12-29),
+runs scripts/verify.sh, commits to main and sends Stefan a Slack summary. If the checks
+fail it goes back to the previous image, says so, and does not try that image again.
 
   image-autobuild.py                 normal run
   image-autobuild.py --check         only say what would change
@@ -28,6 +29,9 @@ LIST = "scripts/runner-tools.mjs"
 REPO = "localhost:5001/ergonlabs/actions-runner"
 MIN_FREE_GB = 10  # kubelet starts evicting runners below 5% (~5 GB)
 MAX_TRIES = 3
+TIDY_BELOW_GB = 15  # run ~/prune-disk.sh (build cache, untagged images) before a build
+WAIT_DAYS = 3  # say so when CI has not been idle long enough for a rollout
+MANIFESTS = ("manifests/20-scale-set.yaml", "manifests/21-scale-set-small.yaml")
 RUNNER = "actions-runner"  # the name used in messages, next to the tool names
 VERSION = re.compile(r"\d{1,4}\.\d{1,4}\.\d{1,4}")
 SHA = re.compile(r"[0-9a-f]{64}")
@@ -106,6 +110,32 @@ TOOLS = {
 }
 
 
+# for the Slack summary: what CI uses it for, and the release notes
+ABOUT = {
+    "node": ("runs the app's code and tests", GH + "/nodejs/node/releases/tag/v{}"),
+    "pnpm": ("installs the JavaScript packages", GH + "/pnpm/pnpm/releases/tag/v{}"),
+    "go": ("builds git-service", "https://go.dev/doc/devel/release#go{}"),
+    "playwright": ("drives the browser tests", GH + "/microsoft/playwright/releases/tag/v{}"),
+    "kind": ("runs the E2E test cluster", GH + "/kubernetes-sigs/kind/releases/tag/v{}"),
+    "kind-kubectl": ("controls the E2E test cluster", GH + "/kubernetes/kubernetes/releases/tag/v{}"),
+    "doppler": ("fetches secrets", GH + "/DopplerHQ/cli/releases/tag/{}"),
+    "golangci-lint": ("checks the Go code", GH + "/golangci/golangci-lint/releases/tag/v{}"),
+    "helm": ("renders Kubernetes charts", GH + "/helm/helm/releases/tag/v{}"),
+    "tilt": ("starts the app for E2E tests", GH + "/tilt-dev/tilt/releases/tag/v{}"),
+    RUNNER: ("GitHub's program that runs our jobs", GH + "/actions/runner/releases/tag/v{}"),
+}
+
+
+def size(old, new):
+    o, n = old.split("."), new.split(".")
+    return "major" if o[0] != n[0] else "minor" if o[1] != n[1] else "patch"
+
+
+def summary(changes):
+    return "\n".join(f"• *{n}* {o} → {v} ({size(o, v)} update): {ABOUT[n][0]}. <{ABOUT[n][1].format(v)}|Release notes>"
+                     for n, (o, v) in changes.items())
+
+
 # --- reading versions ---------------------------------------------------------------------
 def wanted_from_app():
     """The list from sugarmaple-app's main, or None while the script is not there yet."""
@@ -157,7 +187,7 @@ def set_arg(dockerfile, name, value):
 
 
 def live_tag():
-    text = (INFRA / "manifests/20-scale-set.yaml").read_text()
+    text = run(["git", "-C", INFRA, "show", f"origin/main:{MANIFESTS[0]}"])
     return re.search(rf"image: {re.escape(REPO)}:(\S+)", text)[1]
 
 
@@ -219,21 +249,113 @@ def slack(text):
     importlib.import_module("ci-server-alert").send(text)
 
 
+# --- going live ---------------------------------------------------------------------------
+def clone_main(tmp):
+    """A clean copy of arc-infra's main, so a half-edited checkout can never go live."""
+    tree = pathlib.Path(tmp) / "arc-infra"
+    run(["git", "clone", "-q", "--branch", "main", INFRA, tree])
+    url = run(["git", "-C", INFRA, "remote", "get-url", "origin"]).strip()
+    run(["git", "-C", tree, "remote", "set-url", "origin", url])
+    run(["git", "-C", tree, "fetch", "-q", "origin"])
+    run(["git", "-C", tree, "reset", "-q", "--hard", "origin/main"])
+    for k in ("user.name", "user.email"):
+        run(["git", "-C", tree, "config", k, run(["git", "-C", INFRA, "config", k]).strip()])
+    return tree
+
+
+def step(name, cmd, timeout):
+    """Run one step with its output in a log file; returns (worked, output)."""
+    out = STATE_DIR / f"{name}.log"
+    with open(out, "w") as f:
+        try:
+            rc = subprocess.run([str(c) for c in cmd], stdout=f, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, timeout=timeout).returncode
+        except subprocess.TimeoutExpired:
+            f.write("\ntimed out\n")
+            rc = 1
+    return rc == 0, out.read_text()
+
+
+def roll_back(tree, old):
+    """Apply main's manifests again. No idle check: a bad image fails every job anyway."""
+    run(["git", "-C", tree, "checkout", "-q", "origin/main", "--", *MANIFESTS])
+    run(["kubectl", "apply", *(x for m in MANIFESTS for x in ("-f", tree / m))])
+    for _ in range(60):
+        time.sleep(5)
+        pods = run(["kubectl", "get", "pods", "-n", "arc-runners", "-o",
+                    'jsonpath={range .items[*]}{.status.phase}{" "}{.spec.containers[0].image}{"\\n"}{end}'])
+        if f"Running {REPO}:{old}" in pods.splitlines():
+            return True
+    return False
+
+
+def go_live(tag):
+    """Returns "live", "waiting" (CI is busy, nothing changed) or a description of what failed."""
+    with tempfile.TemporaryDirectory(prefix="rollout-", dir=STATE_DIR) as tmp:
+        tree = clone_main(tmp)
+        shutil.copy(INFRA / "config.env", tree / "config.env")  # verify.sh needs it; gitignored
+        old = live_tag()
+        run(["git", "-C", tree, "cherry-pick", f"origin/image/{tag}"])
+        ok, out = step("rollout", [tree / "scripts/rollout-image.sh", tag], 900)
+        if not ok and "applying at" not in out:
+            if "CI is idle" in out:
+                return "waiting"
+            raise Stop(f"the rollout of {tag} could not start: {out.strip()[-300:]}")
+        for attempt in (1, 2):  # a second look, so one slow answer does not undo a good image
+            if ok:
+                good, out = step("verify", [tree / "scripts/verify.sh"], 1200)
+                if good:
+                    break
+        else:
+            bad = [re.sub(r"\x1b\[[0-9;]*m", "", l).strip() for l in out.splitlines() if "FAIL" in l]
+            log("rolling back to", old)
+            try:
+                back = roll_back(tree, old)
+            except Stop as e:
+                log("rollback error:", e)
+                back = False
+            why = "; ".join(bad)[:400] if ok and bad else f"see {STATE_DIR}/{'verify' if ok else 'rollout'}.log on the server"
+            return (f"The live checks failed ({why}). " + (f"CI is back on `{old}`." if back else
+                    f"*I also could not confirm that CI is back on `{old}`, so CI may be down.*"))
+        run(["git", "-C", tree, "commit", "-qam", f"Roll out runner image {tag}\n\n"
+             "Put live by scripts/image-autobuild.py after scripts/verify.sh passed."])
+        for attempt in range(3):
+            try:
+                run(["git", "-C", tree, "push", "-q", "origin", "HEAD:main"])
+                break
+            except Stop:
+                if attempt == 2:
+                    raise
+                run(["git", "-C", tree, "pull", "-q", "--rebase", "origin", "main"])
+        # this image contains every older one's changes, so their branches are done too
+        for b in run(["git", "-C", tree, "for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes/origin/image/"]).split():
+            if b <= f"image/{tag}":
+                subprocess.run(["git", "-C", str(tree), "push", "-q", "origin", "--delete", b], capture_output=True)
+    # keep the everyday checkout current, unless someone is working in it
+    run(["git", "-C", INFRA, "fetch", "-q", "--prune", "origin"])
+    if run(["git", "-C", INFRA, "branch", "--show-current"]).strip() == "main" and \
+            not run(["git", "-C", INFRA, "status", "--porcelain", "--untracked-files=no"]).strip():
+        subprocess.run(["git", "-C", str(INFRA), "merge", "-q", "--ff-only", "origin/main"], capture_output=True)
+    return "live"
+
+
 # --- the build --------------------------------------------------------------------------------
 def build(changes, trial):
+    tidy = HOME / "prune-disk.sh"
+    if shutil.disk_usage("/").free / 1e9 < TIDY_BELOW_GB and tidy.exists():
+        log("tidying the main disk first")
+        step("tidy", [tidy], 900)
     free = shutil.disk_usage("/").free / 1e9
     if free < MIN_FREE_GB:
         raise Stop(f"only {free:.0f} GB free on the server's main disk; the build needs {MIN_FREE_GB} GB")
     tag = "trial" if trial else new_tag()
     image = f"{REPO}:{tag}"
     with tempfile.TemporaryDirectory(prefix="build-", dir=STATE_DIR) as tmp:
-        tree = pathlib.Path(tmp) / "arc-infra"
-        run(["git", "clone", "-q", "--branch", "main", INFRA, tree])
-        if not trial:
-            url = run(["git", "-C", INFRA, "remote", "get-url", "origin"]).strip()
-            run(["git", "-C", tree, "remote", "set-url", "origin", url])
-            run(["git", "-C", tree, "fetch", "-q", "origin", "main"])
-            run(["git", "-C", tree, "reset", "-q", "--hard", "origin/main"])
+        if trial:
+            tree = pathlib.Path(tmp) / "arc-infra"
+            run(["git", "clone", "-q", "--branch", "main", INFRA, tree])
+        else:
+            tree = clone_main(tmp)
         path = tree / "runner-image/Dockerfile"
         text = path.read_text()
         for name, (_, new) in changes.items():
@@ -250,22 +372,17 @@ def build(changes, trial):
         path.write_text(text)
         log("building", image)
         try:
-            for step, cmd in (("build", ["docker", "build", "--progress=plain", "-t", image, tree / "runner-image"]),
-                              ("smoke test", [tree / "scripts/smoke-image.sh", image])):
-                out = STATE_DIR / f"{step.replace(' ', '-')}.log"
-                with open(out, "w") as f:
-                    rc = subprocess.run([str(c) for c in cmd], stdout=f, stderr=subprocess.STDOUT, timeout=1800).returncode
-                if rc:
-                    raise Stop(f"the image {step} failed; the log is {out} on the server")
-                log(step, "passed")
+            for name, cmd in (("build", ["docker", "build", "--progress=plain", "-t", image, tree / "runner-image"]),
+                              ("smoke-test", [tree / "scripts/smoke-image.sh", image])):
+                if not step(name, cmd, 1800)[0]:
+                    raise Stop(f"the image {name} failed; the log is {STATE_DIR}/{name}.log on the server")
+                log(name, "passed")
             if trial:
                 return tag
-            for k in ("user.name", "user.email"):
-                run(["git", "-C", tree, "config", k, run(["git", "-C", INFRA, "config", k]).strip()])
             run(["git", "-C", tree, "checkout", "-q", "-b", f"image/{tag}"])
-            summary = ", ".join(f"{n} {new}" for n, (_, new) in changes.items())
-            run(["git", "-C", tree, "commit", "-qam", f"Runner image {tag}: {summary}\n\n"
-                 "Built and smoke-tested by scripts/image-autobuild.py. Not live until rolled out."])
+            title = ", ".join(f"{n} {new}" for n, (_, new) in changes.items())
+            run(["git", "-C", tree, "commit", "-qam", f"Runner image {tag}: {title}\n\n"
+                 "Built and smoke-tested by scripts/image-autobuild.py. Goes live separately."])
             run(["docker", "push", "-q", image])
             run(["git", "-C", tree, "push", "-q", "origin", f"image/{tag}"])
         finally:
@@ -305,6 +422,25 @@ def main():
             log("could not send the Slack message, will retry:", e)
             save(unsent=text)
 
+    def try_rollout(changes):
+        tag = state["tag"]
+        result = go_live(tag)
+        if result == "live":
+            save(live=tag, failed=None, told_waiting=None)
+            log(tag, "is live")
+            notify(f"CI now runs on the new runner image `{tag}`. All checks passed.\n*What was updated:*\n{summary(changes)}")
+        elif result == "waiting":
+            log("CI is busy; the rollout of", tag, "waits for the next run")
+            if time.time() - state.get("built_at", time.time()) > WAIT_DAYS * 86400 and state.get("told_waiting") != tag:
+                save(told_waiting=tag)
+                notify(f"The new CI runner image `{tag}` has waited {WAIT_DAYS} days because CI is never idle when I check. "
+                      f"I'll keep trying.\n*What it updates:*\n{summary(changes)}")
+        else:
+            save(rejected=state["built"])
+            log(tag, "was rejected:", result)
+            notify(f"The new CI runner image `{tag}` did not work, so I won't use it. {result}\n"
+                  f"*What it would have updated:*\n{summary(changes)}")
+
     quiet = a.check or a.trial
     if not quiet and state.get("unsent"):
         notify(state["unsent"])
@@ -341,20 +477,21 @@ def main():
             return
         # one attempt per set of changes against one Dockerfile
         key = hashlib.sha256(json.dumps([changes, dockerfile], sort_keys=True).encode()).hexdigest()
-        if state.get("built") == key:
+        if state.get("rejected") == key:
             return
         if (state.get("failed") or {}).get("key") == key and state["failed"]["tries"] >= MAX_TRIES:
+            return
+        if state.get("built") == key:
+            try_rollout(changes)
             return
         if ci_busy():
             log("CI is busy; the build waits for the next run")
             return
         log("changes:", changes)
         tag = build(changes, False)
-        save(built=key, tag=tag, failed=None)
-        lines = "\n".join(f"• {n}: {o} → {v}" for n, (o, v) in changes.items())
-        notify(f"A new CI runner image, `{tag}`, is built and passed its tests. It is *not live yet*.\n{lines}\n"
-              f"To switch CI to it, tell the Claude session on `server`: \"roll out image {tag}\".")
+        save(built=key, tag=tag, built_at=time.time(), failed=None)
         log("built", tag)
+        try_rollout(changes)
     except Exception as e:
         log("FAILED:", e if isinstance(e, Stop) else repr(e))
         if quiet:
@@ -363,8 +500,8 @@ def main():
         tries = prev["tries"] + 1 if prev.get("key") == key else 1
         save(failed={"key": key, "tries": tries, "error": str(e)})
         if tries == MAX_TRIES:
-            notify(f"The automatic CI runner image build on `server` failed {MAX_TRIES} times: {e}\n"
-                  "The live image is unchanged. If this is about actions-runner, fix it within weeks: "
+            notify(f"The automatic CI runner image update on `server` failed {MAX_TRIES} times, so I stopped trying: {e}\n"
+                  "If this is about actions-runner, fix it within weeks: "
                   "GitHub stops sending jobs to old versions.")
 
 

@@ -62,10 +62,16 @@ versions sugarmaple-app's `main` needs (`node scripts/runner-tools.mjs`, run in 
 network, over a read-only deploy key) and the latest stable `actions/runner` release, and compares them
 with the ARGs and the `FROM` line in the Dockerfile. The runner only ever moves up, and only once its
 container image is published. If anything differs
-and CI is idle, it builds, smoke-tests and pushes an image, commits the Dockerfile to branch
-`image/<tag>` and sends a Slack message. **It never changes the live image.** To put one live, merge
-that branch into `main` (rebase it first if `main` has moved), run `scripts/rollout-image.sh <tag>` and
-`scripts/verify.sh`, commit the manifests, push, and delete the branch.
+and CI is idle, it builds, smoke-tests and pushes an image and commits the Dockerfile to branch
+`image/<tag>`. **It then puts the image live by itself** (owner's decision, 2026-12-29): as soon as no CI
+run is active it runs `scripts/rollout-image.sh` and `scripts/verify.sh` from a clean copy of `main`,
+commits and pushes to `main`, deletes the finished `image/*` branches and sends a Slack summary of what was
+updated. If the checks fail twice it applies the previous manifests again, sends one message and never retries
+that image; `rejected` in `state.json` holds it. Remove that key to try again.
+
+To stop automatic rollouts, remove the line with `crontab -e`. To go back by hand, run
+`scripts/rollout-image.sh <old tag>`, commit the manifests *and* the older Dockerfile, and expect the builder
+to propose the newer versions again unless it is stopped.
 
 `--check` says what would change; `--trial FILE` builds and tests from a version list in FILE and
 publishes nothing. Working folder, logs and state: `~/image-autobuild`. After three failures on the
