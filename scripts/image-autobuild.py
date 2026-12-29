@@ -9,6 +9,7 @@ smoke-tests an image, pushes it to the local registry and commits the Dockerfile
 image/<tag>. When CI is idle it then puts the image live (Stefan's decision, 2026-12-29),
 runs scripts/verify.sh, commits to main and sends Stefan a Slack summary. If the checks
 fail it goes back to the previous image, says so, and does not try that image again.
+After a rollout it deletes old images: the live, the previous and the newest stay, 3 in all.
 
   image-autobuild.py                 normal run
   image-autobuild.py --check         only say what would change
@@ -339,6 +340,68 @@ def go_live(tag):
     return "live"
 
 
+# --- old images ------------------------------------------------------------------------------
+REGISTRY = ("registry", "http://localhost:5001")  # container, address
+KEEP = 3
+SINGLE = ("application/vnd.docker.distribution.manifest.v2+json", "application/vnd.oci.image.manifest.v1+json")
+DATED = re.compile(r"\d{4}-\d{2}-\d{2}[a-z]?")
+
+
+def manifest(tag):
+    """(digest, parsed manifest) of a tag."""
+    req = urllib.request.Request(f"{REGISTRY[1]}/v2/ergonlabs/actions-runner/manifests/{tag}", headers={"Accept": ", ".join(
+        (*SINGLE, "application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"))})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        if r.headers.get_content_type() not in SINGLE:
+            raise Stop(f"image {tag} is stored in a form the cleanup does not know; nothing was deleted")
+        return r.headers["Docker-Content-Digest"], json.load(r)
+
+
+def clean_registry(*needed):
+    """Keep `needed` (the live and the previous image) and the newest up to KEEP; delete the rest.
+
+    Only this repository's own entries are removed, then the registry's garbage collector frees
+    layers no image uses. Not its --delete-untagged, which can break multi-part images.
+    """
+    name, url = REGISTRY
+    tags = set(json.loads(fetch(f"{url}/v2/ergonlabs/actions-runner/tags/list"))["tags"] or [])
+    if missing := set(needed) - tags:
+        raise Stop(f"{', '.join(sorted(missing))} should be in the registry but is not; nothing was deleted")
+    keep = set(needed)
+    for t in sorted(filter(DATED.fullmatch, tags), reverse=True):
+        if len(keep) < KEEP:
+            keep.add(t)
+    drop = sorted(tags - keep)
+    if not drop:
+        return []
+    kept = {t: manifest(t) for t in keep}
+    digests = {d.removeprefix("sha256:") for d, _ in kept.values()}
+    base = "/var/lib/registry/docker/registry/v2/repositories/ergonlabs/actions-runner/_manifests"
+    stored = run(["docker", "exec", name, "ls", f"{base}/revisions/sha256"]).split()
+    if not digests <= set(stored) or not all(SHA.fullmatch(x) for x in stored):
+        raise Stop("the registry's files are not laid out as expected; nothing was deleted")
+    run(["docker", "exec", name, "rm", "-r", *(f"{base}/tags/{t}" for t in drop),
+         *(f"{base}/revisions/sha256/{x}" for x in stored if x not in digests)])
+    run(["docker", "exec", name, "registry", "garbage-collect", "/etc/docker/registry/config.yml"], timeout=600)
+    run(["docker", "restart", name], timeout=120)  # it remembers deleted layers, which would break the next push
+    for _ in range(30):
+        try:
+            urllib.request.urlopen(f"{url}/v2/", timeout=5).close()
+            break
+        except OSError:
+            time.sleep(1)
+    for t, (digest, m) in kept.items():
+        if manifest(t)[0] != digest:
+            raise Stop(f"image {t} changed during the registry cleanup")
+        for part in (m["config"], *m["layers"]):
+            req = urllib.request.Request(f"{url}/v2/ergonlabs/actions-runner/blobs/{part['digest']}", method="HEAD")
+            with urllib.request.urlopen(req, timeout=30) as r:
+                if int(r.headers["Content-Length"]) != part["size"]:
+                    raise Stop(f"image {t} is damaged after the registry cleanup")
+    log("deleted old images:", ", ".join(drop), "| kept:", ", ".join(sorted(keep)))
+    return drop
+
+
 # --- the build --------------------------------------------------------------------------------
 def build(changes, trial):
     tidy = HOME / "prune-disk.sh"
@@ -423,12 +486,17 @@ def main():
             save(unsent=text)
 
     def try_rollout(changes):
-        tag = state["tag"]
+        tag, previous = state["tag"], live_tag()
         result = go_live(tag)
         if result == "live":
             save(live=tag, failed=None, told_waiting=None)
             log(tag, "is live")
             notify(f"CI now runs on the new runner image `{tag}`. All checks passed.\n*What was updated:*\n{summary(changes)}")
+            try:
+                clean_registry(tag, previous)
+            except Exception as e:  # the rollout worked; this only costs disk space until it is fixed
+                log("registry cleanup FAILED:", e)
+                notify(f"CI is fine, but I could not clean up old runner images on `server`: {e}")
         elif result == "waiting":
             log("CI is busy; the rollout of", tag, "waits for the next run")
             if time.time() - state.get("built_at", time.time()) > WAIT_DAYS * 86400 and state.get("told_waiting") != tag:

@@ -69,6 +69,10 @@ commits and pushes to `main`, deletes the finished `image/*` branches and sends 
 updated. If the checks fail twice it applies the previous manifests again, sends one message and never retries
 that image; `rejected` in `state.json` holds it. Remove that key to try again.
 
+After a rollout it deletes old runner images from the `localhost:5001` registry: the live image, the previous
+one and the newest others stay, 3 in all. It then restarts the registry container (a few seconds) and checks
+that every layer of the kept images is still there. An older image has to be rebuilt from git.
+
 To stop automatic rollouts, remove the line with `crontab -e`. To go back by hand, run
 `scripts/rollout-image.sh <old tag>`, commit the manifests *and* the older Dockerfile, and expect the builder
 to propose the newer versions again unless it is stopped.
