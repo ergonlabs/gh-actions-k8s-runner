@@ -84,16 +84,16 @@ RUN set -eux; \
 #
 # Every *_SHA256 is the vendor's published checksum for the version above it; keep each
 # pair together, because the automatic image build rewrites both.
-ARG HELM_VERSION=3.21.3
-ARG HELM_SHA256=15e041a93a590dce8100f39385cd98c84a765c9e36aeeb9e2dc6ff9e4769e2e0
+ARG HELM_VERSION=3.22.2
+ARG HELM_SHA256=ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
 ARG KUBECTL_VERSION=1.36.2
 ARG KUBECTL_SHA256=1e9045ec32bea85da43de85f0065358529ea7c7a152eca78154fba5b58c27d82
 ARG KUSTOMIZE_VERSION=5.8.1
 ARG YQ_VERSION=4.53.3
 # Keep equal to the TILT_VERSION fallback pin in sugarmaple-app's
 # kind-cluster-bootstrap action, which skips its download when tilt is on PATH.
-ARG TILT_VERSION=0.37.7
-ARG TILT_SHA256=b695193fab68def8310cb971fa60bbe47ba0a782e24f54ebad287c13316a61b0
+ARG TILT_VERSION=0.38.0
+ARG TILT_SHA256=678bb3fbe9fe4ce6a62f67fd7c560cdc661b324a72e82cfd57e2e9b20ff03261
 
 RUN set -eux; \
     cd /tmp; \
@@ -146,8 +146,8 @@ RUN set -eux; \
 # pnpm is the standalone build (bundles its own runtime), so it works before setup-node.
 ARG NODE_VERSION=26.12.1
 ARG NODE_SHA256=6170b2d474e1c626f43cff3adc118df9fe3b573258a4fc3d850c8dbc6b079bbd
-ARG PNPM_VERSION=10.34.9
-ARG PNPM_SHA256=3ec79240658f0ee4e8977f21ee2c598c7a8b8d06b86dc564f2ec6cb099fd8ac2
+ARG PNPM_VERSION=10.34.10
+ARG PNPM_SHA256=fceb713618a4251feabbdf397d0ff941a098096f04e4f83df244d8745d74b62c
 RUN set -eux; \
     cd /tmp; \
     d="/opt/baked-tools/node/${NODE_VERSION}"; \
@@ -224,12 +224,12 @@ RUN set -eux; \
 # steps that call the binary on PATH (for golangci-lint-action: install-mode: none).
 ARG KIND_VERSION=0.33.0
 ARG KIND_SHA256=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
-ARG KIND_KUBECTL_VERSION=1.37.1
-ARG KIND_KUBECTL_SHA256=65691ff77eb6fa44c908b77a1082c9f092c3b9733b5cefabec0d1104890e21a8
+ARG KIND_KUBECTL_VERSION=1.38.0
+ARG KIND_KUBECTL_SHA256=1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd
 ARG DOPPLER_VERSION=3.77.1
 ARG DOPPLER_SHA256=001f89a42629f9cb827cd86683c4c2dbf87c6299a8d6130643b98044bf5ed80a
-ARG GOLANGCI_LINT_VERSION=2.15.0
-ARG GOLANGCI_LINT_SHA256=9b7fe6a6bf6334b98decf8d86b11415ea7889afdabdd1959fdce23af2a9ebcea
+ARG GOLANGCI_LINT_VERSION=2.16.0
+ARG GOLANGCI_LINT_SHA256=9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758
 RUN set -eux; \
     cd /tmp; \
     d="/opt/baked-tools/kind/v${KIND_VERSION}/amd64"; \
