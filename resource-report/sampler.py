@@ -278,6 +278,14 @@ def cg_pids(d):
 
 def subtree_pid(d):
     """cgroup v2 keeps processes only in leaves, so look below d too."""
+    # Dead kind nodes leave their whole tree (~150 cgroups each) behind on the host. Walking
+    # ~290 of those stretched the 1 s sample interval to ~16 s (2027-01-01); the kernel already
+    # knows whether anything below d is alive.
+    try:
+        if "populated 0" in read(os.path.join(d, "cgroup.events")):
+            return None
+    except OSError:
+        return None
     for root, dirs, _ in os.walk(d):
         ps = cg_pids(root)
         if ps:
